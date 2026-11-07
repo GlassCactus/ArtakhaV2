@@ -178,7 +178,7 @@ vec3 BlinnPhong(vec3 color)
 
 void main()
 {
-	vec3 baseColor = (colorByRow == 1) ? Gradient(T.x) : yarnColor;
+	vec3 baseColor = (colorByRow == 1) ? Viridis(T.x) : yarnColor;
 	vec3 blinnPhong = BlinnPhong(baseColor);
 	float shadow = calculateShadows(fragPosLightSpace);
 	FragColor = vec4(blinnPhong * (1.0f - shadow), 1.0f);

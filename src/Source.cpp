@@ -24,6 +24,7 @@
 #include <sstream>
 #include <cstdint>
 #include <cstring>
+#include <random>
 
 #include "VertexBuffer.h"
 #include "VertexBufferLayout.h"
@@ -42,7 +43,7 @@
 
 #define EIGEN_VECTORIZE_AVX2
 #define PI 3.1415926f
-#define SPLINESAMPLES 8
+#define SPLINESAMPLES 16
 
 float BIAS = 0.001f;
 const unsigned int width = 1080;
@@ -100,6 +101,9 @@ float kShear = 0.2f;
 float kWale = 2.0f;
 
 //Neighbor-Aware solver
+float restJitter = 0.0f;
+int jitterSeed = 67;
+
 float kernelSpring = 2.0f;
 float boundSpring = 1.0f;
 float eShear = 2.0f;
@@ -178,11 +182,12 @@ std::string GetScreenshotFilename()
 	return filename;
 }
 
-//*********************************************************************************************************//
+//*****************************************************************************************************************//
 //*************************// ALL RELEVANT STITCH MESH RELATED RELAXATION STUFF //*************************//
-//*********************************************************************************************************//
+//*****************************************************************************************************************//
 
 //This is Kui's knot struct construction. Haven't used them yet but here it is future me.
+//ngl might scrap this. 
 struct StitchKnots
 {
 	glm::vec3 pos; //x_k
@@ -203,26 +208,32 @@ struct StitchKnots
 
 	glm::vec3 d_dir; //direction from c0 to c1
 	glm::vec3 b_dir; //perpendicular to d. AKA the direction from p0 to p1
-	glm::vec3 normal; //normal of the sticth face
+	glm::vec3 normal; //normal of the stitch face
 
 };
+
+//basic stitch library
+enum class StitchType : uint8_t {Knit, Purl};
 
 struct StitchMesh
 {
 	std::vector<glm::vec3> vertices;
+	std::vector<float> scaleCourse, scaleWale; //haha scale whale
 
 	struct Face
 	{
-		int bl, br, tl, tr; //bottom left, etc/
+		int bl, br, tl, tr; //bottom left, etc. Zigzag pattern b/c I decided I wanted trIAGNlES instead of indexed quads. I honestly can leave it as is b/c the entire this is analyzed AS a quad so yay?
 	};
 
 	std::vector<Face> faces;
+	std::vector<StitchType> faceType;
 
 	int nRows, nCols;
 	float stitchHeight;
 	float stitchWidth;
 };
 
+//the bread and butter. Will be adding more to the dual.
 struct DualGraph
 {
 	std::vector<glm::vec3> nodes;
@@ -239,6 +250,7 @@ struct DualGraph
 
 //ok deal with this initialization later looks liek this is the annoying bit, BUUUT I THiNK I WE CAN FIND CLOSEST POINTS IN QUADRANTS.
 //I mean it LOOKS like they're distinctly in the four "corners"
+//This might be scrapped later. this is Kui's knot paper thing.
 void InitKnots(const StitchMesh& sm, int faceIdx, float yarnRadius)
 {
 	StitchKnots k;
@@ -250,6 +262,7 @@ void InitKnots(const StitchMesh& sm, int faceIdx, float yarnRadius)
 
 }
 
+//Frenet Tube struct.
 struct TubeFrame
 {
 	glm::vec3 tangent;
@@ -262,7 +275,7 @@ TubeFrame InitFrame(glm::vec3 tangent)
 {
 	glm::vec3 up = glm::vec3(0.0f, 1.0f, 0.0f);
 
-	if (abs(glm::dot(tangent, up)) >= 0.99f)
+	if (abs(glm::dot(tangent, up)) >= 0.99f) //attempt to make the normals consistent throughout each stitch.
 		up = glm::vec3(1.0f, 0.0f, 0.0f);
 
 	glm::vec3 binormal = normalize(cross(tangent, up)); //(basically the "right" vector)
@@ -350,7 +363,7 @@ glm::vec3 CatmullRom(glm::vec3 p0, glm::vec3 p1, glm::vec3 p2, glm::vec3 p3, flo
 		(-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
 }
 
-glm::vec3 CatmullRomTangent(glm::vec3 p0, glm::vec3 p1, glm::vec3 p2, glm::vec3 p3, float t)
+glm::vec3 CatmullRomTangent(glm::vec3 p0, glm::vec3 p1, glm::vec3 p2, glm::vec3 p3, float t) //derivative of the CatmullRom iirc
 {
 	float t2 = t * t;
 	glm::vec3 CRtan = 0.5f * 
@@ -361,7 +374,7 @@ glm::vec3 CatmullRomTangent(glm::vec3 p0, glm::vec3 p1, glm::vec3 p2, glm::vec3 
 	return normalize(CRtan);
 }
 
-void BuildStitchMesh(StitchMesh& sm, int nRows, int nCols, float stitchWidth, float stitchHeight)
+void BuildStitchMesh(StitchMesh& sm, int nRows, int nCols, float stitchWidth, float stitchHeight, float jitter = 0.0f, int seed = 67)
 {
 	sm.nRows = nRows;
 	sm.nCols = nCols;
@@ -392,9 +405,51 @@ void BuildStitchMesh(StitchMesh& sm, int nRows, int nCols, float stitchWidth, fl
 			sm.faces.push_back(f);
 		}
 	}
+
+	sm.faceType.assign(nRows * nCols, StitchType::Knit);
+
+	std::mt19937 rng(seed);
+	std::normal_distribution<float> gauss(0.0f, 1.0f);
+
+	int N = nRows * nCols;
+	std::vector<float> noise(N), rowT(nRows);
+	for (auto& x : noise) x = gauss(rng);
+	for (auto& x : rowT)  x = gauss(rng);
+
+	// one box-blur pass for spatial correlation
+	std::vector<float> blurred = noise;
+
+	for (int r = 1; r < nRows - 1; r++)
+	{
+		for (int c = 1; c < nCols - 1; c++)
+		{
+			blurred[r * nCols + c] = 0.2f * (noise[r * nCols + c] + noise[(r - 1) * nCols + c] + noise[(r + 1) * nCols + c] + noise[r * nCols + c - 1] + noise[r * nCols + c + 1]);
+		}
+	}
+
+	const float fade = 2.0f; // faces over which jitter ramps from 0 to full; 1 = hard cutoff
+
+	sm.scaleCourse.resize(N);
+	sm.scaleWale.resize(N);
+
+	for (int r = 0; r < nRows; r++)
+	{
+		for (int c = 0; c < nCols; c++)
+		{
+			int i = r * nCols + c;
+			int edgeDist = std::min(std::min(r, nRows - 1 - r), std::min(c, nCols - 1 - c));
+			float w = glm::clamp(edgeDist / fade, 0.0f, 1.0f); // 0 on the border ring
+
+			float x = 0.7f * blurred[i] * 2.2f + 0.3f * rowT[r];
+			float sc = glm::clamp(1.0f + w * jitter * x, 0.5f, 1.5f);
+
+			sm.scaleCourse[i] = sc;
+			sm.scaleWale[i] = 1.0f / sc;
+		}
+	}
 }
 
-void BuildDualGraph(StitchMesh& sm, DualGraph& dg)
+void BuildDualGraph(StitchMesh& sm, DualGraph& dg) //averages the location of every surrounding vertices of the stitch mesh with special handling of edge and corner cases. This was surprisingly fucking annoying b/c i was being dumb lol.
 {
 	dg.nRows = sm.nRows;
 	dg.nCols = sm.nCols;
@@ -426,18 +481,94 @@ void BuildDualGraph(StitchMesh& sm, DualGraph& dg)
 	}
 }
 
+// Moller–Trumbore. Returns hit distance t, or -1 on miss.
+static float RayTri(glm::vec3 o, glm::vec3 d, glm::vec3 a, glm::vec3 b, glm::vec3 c)
+{
+	glm::vec3 e1 = b - a;
+	glm::vec3 e2 = c - a;
+	glm::vec3 p = glm::cross(d, e2);
+	float det = glm::dot(e1, p);
+
+	if (fabs(det) < 1e-8f) 
+		return -1.0f;
+
+	float inv = 1.0f / det;
+	glm::vec3 s = o - a;
+	float u = glm::dot(s, p) * inv;
+
+	if (u < 0.0f || u > 1.0f) 
+		return -1.0f;
+
+	glm::vec3 q = glm::cross(s, e1);
+	float v = glm::dot(d, q) * inv;
+
+	if (v < 0.0f || u + v > 1.0f) 
+		return -1.0f;
+
+	float t = glm::dot(e2, q) * inv;
+	return t > 0.0f ? t : -1.0f;
+}
+
+// Returns the index of the face under the cursor, or -1.
+static int PickFace(const StitchMesh& sm, GLFWwindow* w, const glm::mat4& proj, const glm::mat4& view, const glm::mat4& model)
+{
+	double mx;
+	double my;
+	int ww;
+	int wh;
+	glfwGetCursorPos(w, &mx, &my);
+	glfwGetWindowSize(w, &ww, &wh);
+	float nx = 2.0f * float(mx) / ww - 1.0f;
+	float ny = 1.0f - 2.0f * float(my) / wh;
+
+	glm::mat4 inv = glm::inverse(proj * view * model);
+	glm::vec4 n = inv * glm::vec4(nx, ny, -1.0f, 1.0f);
+	glm::vec4 f = inv * glm::vec4(nx, ny, 1.0f, 1.0f);
+	glm::vec3 o = glm::vec3(n) / n.w;
+	glm::vec3 d = glm::normalize(glm::vec3(f) / f.w - o);
+
+	int best = -1; float bestT = FLT_MAX;
+	for (int i = 0; i < (int)sm.faces.size(); i++)
+	{
+		const auto& F = sm.faces[i];
+		glm::vec3 bl = sm.vertices[F.bl], br = sm.vertices[F.br];
+		glm::vec3 tl = sm.vertices[F.tl], tr = sm.vertices[F.tr];
+
+		for (float t : { RayTri(o, d, bl, br, tr), RayTri(o, d, bl, tr, tl) })
+			if (t > 0.0f && t < bestT) 
+			{
+				bestT = t; 
+				best = i; 
+			}
+	}
+	return best;
+}
+
+//This is the implemtation of Yura's neighbor aware paper but using a second order optimizer instead. 
+//Cem's recommendation to go this route to guarantee a global solution. To be honest the Bend and Slide were not derived fully and I took an approximation. I'll update it later properly but it works for now.
 
 void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSpring, float boundSpring, float eShear, float eBend, float eSlide, float rCourse, float rWale)
 {
-	int N = dg.nodes.size();
-	std::vector<glm::vec3> gradient(N);
-	std::vector<glm::mat3> hessian(N);
-	std::vector<Eigen::Triplet<float>> triplets; //will use this to store hessian values
-	Eigen::VectorXf grad(3 * N); //new global gradient
+	int N = dg.nodes.size(); //number of nodes total
+	std::vector<glm::vec3> gradient(N); //calculates gradient
+	//std::vector<glm::mat3> hessian(N); //Unused. Replaced by the triplets 
+	std::vector<Eigen::Triplet<float>> triplets; //will use this to store hessian values as (row, col, hessian value)
+	Eigen::VectorXf grad(3 * N); //new global gradient needed to solve the sparse system
 	grad.setZero();
 
+	auto Rc = [&](int a, int b) 
+		{ 
+			return 0.5f * rCourse * (sm.scaleCourse[a] + sm.scaleCourse[b]); 
+		};
+
+	auto Rw = [&](int a, int b) 
+		{ 
+			return 0.5f * rWale * (sm.scaleWale[a] + sm.scaleWale[b]);   
+		};
+
 	//Makes it a lot easier to set the blocks in the sparse matrix. Each entry will fill out a 3x3 matrix inside the larger sparse matrix and then we'll solve the sparse system simultaneously.
-	//it's like the local one I did before, but I'm putting them into one giant sparse matrix and then using Conjugate to solve through it.
+	//tl;dr every energy term touches several nodes so we're using a 3x3 block
+	//it's like the local one I did before, but I'm putting them into one giant sparse matrix and then using CG to solve through it.
 	auto AddBlock = [&](int a, int b, const glm::mat3& H)
 	{
 		for (int r = 0; r < 3; r++)
@@ -450,7 +581,6 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 	};
 
 	gradient.assign(N, glm::vec3(0.0f));
-	hessian.assign(N, glm::mat3(0.0f));
 
 	for (int idx = 0; idx < (int)dg.neighbors.size(); idx++)
 	{
@@ -460,6 +590,7 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 		//j = index of second node
 		//L = restLength of each singular course and wale quad
 		//eSpring = spring constant. Will be different depending if it's a boundary spring or a kernel spring
+		//This section is DONE. 2nd ORder DONE
 		auto Spring = [&](int i, int j, float L, float eSpring)
 		{
 			glm::vec3 xi = dg.nodes[i];
@@ -475,10 +606,8 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 
 			glm::mat3 nnT = glm::outerProduct(n, n);
 			float kIso = glm::max(0.0f, 1.0f - (L / len)); //transverse eigenvalue; goes negative on a compressed spring and CG can't solve an indefinite matrix
-			glm::mat3 H = eSpring * (kIso * glm::mat3(1.0f) + (L / len) * nnT);
 
-			hessian[i] += H;
-			hessian[j] += H;
+			glm::mat3 H = eSpring * (kIso * glm::mat3(1.0f) + (L / len) * nnT);
 
 			AddBlock(i, i, H);
 			AddBlock(j, j, H);
@@ -488,24 +617,32 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 
 		//Kernel Spring - For anything with 4 neighbors
 		if (neighbor.top >= 0 && neighbor.bot >= 0)
-			Spring(neighbor.top, neighbor.bot, rWale * 2.0f, kernelSpring);
+			Spring(neighbor.top, neighbor.bot, Rw(idx, neighbor.top) + Rw(idx, neighbor.bot), kernelSpring);
+			//Spring(neighbor.top, neighbor.bot, rWale * 2.0f, kernelSpring);
 
 		if (neighbor.left >= 0 && neighbor.right >= 0)
-			Spring(neighbor.left, neighbor.right, rCourse * 2.0f, kernelSpring);
+			Spring(neighbor.left, neighbor.right, Rc(idx, neighbor.left) + Rc(idx, neighbor.right), kernelSpring);
+			//Spring(neighbor.left, neighbor.right, rCourse * 2.0f, kernelSpring);
 
 		//Boundary Springs - for anything that does not have all 4 neighbors. Will check to see which direction is "empty" and proceed to calculate the boundary spring forces
 		if (neighbor.left < 0)
-			Spring(idx, neighbor.right, rCourse, boundSpring);
+			Spring(idx, neighbor.right, Rc(idx, neighbor.right), boundSpring);
+			//Spring(idx, neighbor.right, rCourse, boundSpring);
 
 		if (neighbor.right < 0)
-			Spring(neighbor.left, idx, rCourse, boundSpring);
+			Spring(neighbor.left, idx, Rc(neighbor.left, idx), boundSpring);
+			//Spring(neighbor.left, idx, rCourse, boundSpring);
 
 		if (neighbor.top < 0)
-			Spring(idx, neighbor.bot, rWale, boundSpring);
+			Spring(idx, neighbor.bot, Rw(idx, neighbor.bot), boundSpring);
+			//Spring(idx, neighbor.bot, rWale, boundSpring);
 
 		if (neighbor.bot < 0)
-			Spring(neighbor.top, idx, rWale, boundSpring);
+			Spring(neighbor.top, idx, Rw(neighbor.top, idx), boundSpring);
+			//Spring(neighbor.top, idx, rWale, boundSpring);
 
+
+		//The second order derivation for the shear is complete
 		auto Shear = [&](int t, int r, int b, int l)
 		{
 			glm::vec3 vc = dg.nodes[r] - dg.nodes[l];
@@ -522,16 +659,11 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 			gradient[b] += xb;
 			gradient[l] += xl;
 
-			//Intuitively the dot product is bilinear so it's derivative will basically be a constant and its 2nd derivative becomes 0. Just left with the outerproduct and k
+			//Intuitively the dot product is bilinear so it's derivative will basically be a constant. Just left with the outerproduct and k
 			glm::mat3 Hcourse = eShear * glm::outerProduct(vc, vc);
 			glm::mat3 Hwale = eShear * glm::outerProduct(vw, vw);
-			//glm::mat3 Hcross = eShear * glm::outerProduct(vc, vw);
+			//glm::mat3 Hcross = eShear * glm::outerProduct(vc, vw); //if something messes up can drop the dot * I term to make is gauss newton.
 			glm::mat3 Hcross = eShear * (glm::outerProduct(vc, vw) + dot * glm::mat3(1.0f));
-
-			hessian[t] += Hcourse;
-			hessian[b] += Hcourse;
-			hessian[r] += Hwale;
-			hessian[l] += Hwale;
 
 			AddBlock(t, t, Hcourse);
 			AddBlock(b, b, Hcourse);
@@ -561,7 +693,7 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 			Shear(neighbor.top, neighbor.right, neighbor.bot, neighbor.left);
 		}
 
-		//eeeeuuurgh
+		//eeeeuuurgh needs proper 2nd order derivation but it was annoying so I did Gauss-Newton for both Bend and Slide
 		auto Bend = [&](int i0, int i1, int i2)
 		{
 			glm::vec3 x0 = dg.nodes[i0];
@@ -593,9 +725,6 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 			gradient[i2] += g2;
 
 			glm::vec3 u = dc_dv0 - dc_dv1;
-			hessian[i0] += eBend * glm::outerProduct(dc_dv0, dc_dv0);
-			hessian[i1] += eBend * glm::outerProduct(u, u);
-			hessian[i2] += eBend * glm::outerProduct(dc_dv1, dc_dv1);
 
 			AddBlock(i0, i0, eBend * glm::outerProduct(dc_dv0, dc_dv0));
 			AddBlock(i1, i1, eBend * glm::outerProduct(u, u));
@@ -635,10 +764,6 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 			gradient[i1] += dEds * ds_dx1;
 			gradient[i2] += dEds * ds_dx2;
 
-			hessian[i0] += eSlide * glm::outerProduct(ds_dx0, ds_dx0);
-			hessian[i1] += eSlide * glm::outerProduct(ds_dx1, ds_dx1);
-			hessian[i2] += eSlide * glm::outerProduct(ds_dx2, ds_dx2);
-
 			AddBlock(i0, i0, eSlide* glm::outerProduct(ds_dx0, ds_dx0));
 			AddBlock(i1, i1, eSlide* glm::outerProduct(ds_dx1, ds_dx1));
 			AddBlock(i2, i2, eSlide* glm::outerProduct(ds_dx2, ds_dx2));
@@ -667,6 +792,7 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 		}
 	}
 
+	//It works but for testing reasons gravity is currently set to zero. I didn't add any units so idk what's good to use as gravity.
 	for (int i = 0; i < N; i++)
 	{
 		gradient[i].z += MASS * GRAVITY;
@@ -677,6 +803,7 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 		triplets.emplace_back(i, i, EPSILON); //adding a small epsilon as a triplet
 	}
 
+	//Using Eigen's Conjugate Gradient since I couldn't be bothered to make my own.
 	Eigen::SparseMatrix<float> H(3 * N, 3 * N);
 	H.setFromTriplets(triplets.begin(), triplets.end());
 
@@ -698,7 +825,8 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 		dg.nodes[i].z += timeStep * dx[3 * i + 2];
 	}
 
-	//I'm stupid. I forgot that I made sm.nCols and sm.nRows represent the number of FACES. This means the sm dimension is REALLY sm.nCols + 1 and sm.nRows + 1. lol so stupid.
+	//I'm stupid. I forgot that I made sm.nCols and sm.nRows represent the number of FACES. This means the sm dimension is REALLY sm.nCols + 1 and sm.nRows + 1. 
+	//Do NOT adjust this portion at all.
 	for (int r = 0; r <= sm.nRows; r++)
 	{
 		for (int c = 0; c <= sm.nCols; c++)
@@ -1197,7 +1325,7 @@ std::vector<glm::vec3> KnitTemplate()
 		L2,
 		c0left, //c0 LEFT
 		{0.5f,  0.875f, -yarnRadius},
-		c0right, //c0 RIGHT
+		c0right, //c0 RIGHTs
 		R1,
 		R2,
 		c1right, //c1 RIGHT
@@ -1842,6 +1970,12 @@ void MorphStitchMesh(StitchMesh& sm, DualGraph& dg, MorphType type, float amount
 	}
 }
 
+// A purl is a knit seen from the back: flip which side of the face each yarn point sits on.
+static std::vector<glm::vec3> MirrorZ(std::vector<glm::vec3> t)
+{
+	for (auto& p : t) p.z = -p.z;
+	return t;
+}
 // ============================================================================================================================ //
 // ============================================== COLLECT YARN CENTERLINE CURVES ============================================== //
 
@@ -2511,6 +2645,8 @@ static bool ExportFromCommandLine(int argc, char* argv[], int& exitCode)
 	eShear       = FloatArg("--e-shear",       eShear);
 	eBend        = FloatArg("--e-bend",        eBend);
 	eSlide       = FloatArg("--e-slide",       eSlide);
+	restJitter = FloatArg("--jitter", restJitter);
+	jitterSeed = IntArg("--seed", jitterSeed);
 
 	//Without --export the overrides still stand, so the viewer opens preconfigured.
 	if (!HasFlag("--export")) return false;
@@ -2518,6 +2654,7 @@ static bool ExportFromCommandLine(int argc, char* argv[], int& exitCode)
 	//Neighbor-aware by default: it settles in a couple of hundred iterations at any
 	//swatch size, where the original solver needs tens of thousands on a large one.
 	std::string solver = StrArg("--solver", "neighbor");
+
 
 	if (solver != "original" && solver != "neighbor")
 	{
@@ -2530,7 +2667,7 @@ static bool ExportFromCommandLine(int argc, char* argv[], int& exitCode)
 	DualGraph dg;
 
 	//The +2 border matches what RegenerateKnit builds for the viewer.
-	BuildStitchMesh(sm, iRows + 2, iCols + 2, stitchWidth, stitchHeight);
+	BuildStitchMesh(sm, iRows + 2, iCols + 2, stitchWidth, stitchHeight, restJitter, jitterSeed);
 	BuildDualGraph(sm, dg);
 
 	std::cout << "Exporting " << iRows << "x" << iCols << " swatch (+2 border), solver=" << solver << std::endl;
@@ -2857,7 +2994,7 @@ int main(int argc, char* argv[])
 		int nRows = iRows + 2;
 		int nCols = iCols + 2;
 
-		BuildStitchMesh(sm, nRows, nCols, stitchWidth, stitchHeight);
+		BuildStitchMesh(sm, nRows, nCols, stitchWidth, stitchHeight, restJitter, jitterSeed);
 		BuildDualGraph(sm, dg);
 
 		float rCourse = restLengthCourse;
@@ -3027,10 +3164,57 @@ int main(int argc, char* argv[])
 	};
 
 	RegenerateKnit();
+	std::vector<uint8_t> selected(sm.faces.size(), 0); //1 = selected, 0 = unselected, same indexing as a face
+	uint8_t paintValue = 1; // what a drag writes when its selected or released
+	bool painting = false; //true while a drag is held on the stitch mesh
+	bool wasDown = false;
 
 	//WIREFRAME
 	//glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-	
+	// 
+	//***************************************************************************************************************//
+	//***************************************************************************************************************//
+	// Turns out I can just make the tiniest shader here for the highlights lol
+	const char* hVS = R"(
+	#version 410 core
+	layout(location = 0) in vec3 aPos;
+	uniform mat4 model, view, projection;
+	void main() 
+	{ 
+		gl_Position = projection * view * model * vec4(aPos, 1.0); 
+	})";
+
+	const char* hFS = R"(
+	#version 410 core
+	uniform vec3 color;
+	out vec4 FragColor;
+	void main() 
+	{ 
+		FragColor = vec4(color, 0.35); 
+	})";  
+
+	Shader highlightShader(hVS, "", "", "", hFS);
+
+	// One quad: 4 positions, updated every frame to match the selected face
+	unsigned int hVAO, hVBO, hEBO;
+	glGenVertexArrays(1, &hVAO);
+	glGenBuffers(1, &hVBO);
+	glGenBuffers(1, &hEBO);
+
+	glBindVertexArray(hVAO);
+	glBindBuffer(GL_ARRAY_BUFFER, hVBO);
+	glBufferData(GL_ARRAY_BUFFER, 4 * sizeof(glm::vec3), nullptr, GL_DYNAMIC_DRAW);
+	glEnableVertexAttribArray(0);
+	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(glm::vec3), (void*)0);
+
+	unsigned int hIdx[6] = { 0, 1, 2, 0, 2, 3 };       // quad order: bl, br, tr, tl since I'm doing everything with triangles
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, hEBO);       // stays bound inside the VAO
+	glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(hIdx), hIdx, GL_STATIC_DRAW);
+	glBindVertexArray(0);
+
+	//***************************************************************************************************************//
+	//***************************************************************************************************************//
+
 	while (!glfwWindowShouldClose(window))
 	{
 		ImGui_ImplOpenGL3_NewFrame();
@@ -3098,9 +3282,9 @@ int main(int argc, char* argv[])
 		model = glm::scale(model, glm::vec3(0.5f, 0.5f, 0.5f));
 		glm::mat4 normalMat = transpose(inverse(model));
 
-	//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++//
+	//+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++//
 	//+++++++++++++++++++++++++++++ YEARN FOR THE YARN +++++++++++++++++++++++++++++++//
-	//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++//
+	//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++//
 
 		yarnShader.Bind();
 		yarnVAO.Bind();
@@ -3141,44 +3325,29 @@ int main(int argc, char* argv[])
 			GenerateTube(pts, tans, yarnRadius, sides, yarnVertices, yarnIndices, row, fixRotation);
 		};
 
+		size_t gridIndexCount = 0;
+
 		if (showMesh)
 		{
-			// push flat quads directly from stitch mesh vertices
-			for (auto& face : sm.faces)
+			unsigned int base = yarnVertices.size() / 8;
+			int stride = sm.nCols + 1;
+
+			for (auto& v : sm.vertices)
 			{
-				glm::vec3 bl = sm.vertices[face.bl];
-				glm::vec3 br = sm.vertices[face.br];
-				glm::vec3 tl = sm.vertices[face.tl];
-				glm::vec3 tr = sm.vertices[face.tr];
-
-				glm::vec3 n = glm::normalize(glm::cross(tr - bl, tl - br));
-
-				unsigned int base = yarnVertices.size() / 8;
-				auto pushVert = [&](glm::vec3 p, glm::vec2 uv)
-				{
-					yarnVertices.push_back(p.x);
-					yarnVertices.push_back(p.y);
-					yarnVertices.push_back(p.z);
-					yarnVertices.push_back(n.x);
-					yarnVertices.push_back(n.y);
-					yarnVertices.push_back(n.z);
-					yarnVertices.push_back(uv.y);
-					yarnVertices.push_back(uv.x);
-				};
-
-				pushVert(bl, { 0,0 });
-				pushVert(br, { 1,0 });
-				pushVert(tl, { 0,1 });
-				pushVert(tr, { 1,1 });
-
-				// two triangles per quad
-				yarnIndices.push_back(base + 0);
-				yarnIndices.push_back(base + 1);
-				yarnIndices.push_back(base + 2);
-				yarnIndices.push_back(base + 1);
-				yarnIndices.push_back(base + 3);
-				yarnIndices.push_back(base + 2);
+				yarnVertices.insert(yarnVertices.end(), { v.x, v.y, v.z, 0.0f, 0.0f, 1.0f, 0.5f, 0.5f });
 			}
+
+			for (int r = 0; r <= sm.nRows; r++)
+			{
+				for (int c = 0; c <= sm.nCols; c++)
+				{
+					unsigned int i = base + r * stride + c;
+					if (c < sm.nCols) { yarnIndices.push_back(i); yarnIndices.push_back(i + 1); }
+					if (r < sm.nRows) { yarnIndices.push_back(i); yarnIndices.push_back(i + stride); }
+				}
+			}
+
+			gridIndexCount = yarnIndices.size();
 		}
 
 		else
@@ -3295,9 +3464,10 @@ int main(int argc, char* argv[])
 				//The actual stitch mesh
 				else
 				{
-					SampleTemplate(knitTemp, bl, br, tl, tr, rowColoring, 360.0f);
-					SampleTemplate(purlTemp1, bl, br, tl, tr, rowColoring, 0.0f);
-					SampleTemplate(purlTemp2, bl, br, tl, tr, rowColoring, 0.0f);
+					bool purl = sm.faceType[idx] == StitchType::Purl;
+					SampleTemplate(purl ? MirrorZ(knitTemp) : knitTemp, bl, br, tl, tr, rowColoring, 360.0f);
+					SampleTemplate(purl ? MirrorZ(purlTemp1) : purlTemp1, bl, br, tl, tr, rowColoring, 0.0f);
+					SampleTemplate(purl ? MirrorZ(purlTemp2) : purlTemp2, bl, br, tl, tr, rowColoring, 0.0f);
 				}
 
 
@@ -3346,6 +3516,53 @@ int main(int argc, char* argv[])
 		yarnModel = glm::rotate(yarnModel, glm::radians(180.0f), glm::vec3(0.0f, 0.0f, 1.0f)); //180 to have it on the "upright"
 		//yarnModel = glm::rotate(yarnModel, glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f)); //-90 to have it on the "floor"
 
+		//***************************************************************************************************************//
+		//***************************************************************************************************************//
+		//Knit selection and logic for holding down 
+		//pressed only becomes true whena  click starts outside the IMGUI Window;
+		//painting is what stops a drag that started on a slider from painting quads when it crosses the mesh
+
+		if (selected.size() != sm.faces.size())
+		{
+			selected.assign(sm.faces.size(), 0);
+		}
+
+
+		bool pressed = UImode && LEFTMOUSE && !wasDown && !io.WantCaptureMouse;
+		
+		if (pressed)
+			painting = true;
+
+		if (!LEFTMOUSE)
+			painting = false;
+
+		if (painting)
+		{
+			int f = PickFace(sm, window, projection, view, yarnModel);
+			bool shift = glfwGetKey(window, GLFW_KEY_R) == GLFW_PRESS;
+
+			if (pressed)
+			{
+				if (!shift)
+					std::fill(selected.begin(), selected.end(), 0);
+				
+				if (f >= 0 && shift)
+				{
+					paintValue = !selected[f];
+				}
+
+				else
+					paintValue = 1;
+			}
+
+			if (f >= 0)
+				selected[f] = paintValue;
+		}
+
+		wasDown = LEFTMOUSE;
+		//***************************************************************************************************************//
+		//***************************************************************************************************************//
+
 		glm::mat4 yarnNormalMat = transpose(inverse(yarnModel));
 
 		yarnShader.SetUniform1f("GAMMA", GAMMA);
@@ -3362,23 +3579,46 @@ int main(int argc, char* argv[])
 
 		yarnShader.SetUniform1i("colorByRow", colorByRow);
 
-		//When I eventually add the Fiber level rendering portion. These should be the parameters according to the paper minus the LoD part.
-		//yarnShader.SetUniform1i("nFiberMax", 30);
-		//yarnShader.SetUniform1i("subdivisions", SPLINESAMPLES);
-		//yarnShader.SetUniform1f("alpha", 1.0f);
-		//yarnShader.SetUniform1f("Rmin", yarnRadius);
-		//yarnShader.SetUniform1f("Rmax", yarnRadius + 0.05f);
-		//yarnShader.SetUniform1f("RmaxLoop", yarnRadius + 0.1);
-		//yarnShader.SetUniform1i("nPly", 8);
-		//yarnShader.SetUniform1f("eN", 1.0f);
-		//yarnShader.SetUniform1f("eB", 1.0f);
-		//yarnShader.SetUniform1f("yarnFiberRadius", 0.01f);
-
 		glActiveTexture(GL_TEXTURE2);
 		glBindTexture(GL_TEXTURE_2D, depthMap);
 		yarnShader.SetUniform1i("depthMap", 2);
 
-		glDrawElements(GL_TRIANGLES, (GLsizei)yarnIndices.size(), GL_UNSIGNED_INT, 0);
+		glDrawElements(GL_LINES, (GLsizei)gridIndexCount, GL_UNSIGNED_INT, 0);
+		glDrawElements(GL_TRIANGLES, (GLsizei)(yarnIndices.size() - gridIndexCount), GL_UNSIGNED_INT, (void*)(gridIndexCount * sizeof(unsigned int)));
+
+		std::vector<glm::vec3> hv;
+		std::vector<unsigned int> hi;
+		for (int i = 0; i < (int)selected.size(); i++)
+		{
+			if (!selected[i]) continue;
+			const auto& F = sm.faces[i];
+			unsigned int b = (unsigned int)hv.size();
+			hv.insert(hv.end(), { sm.vertices[F.bl], sm.vertices[F.br], sm.vertices[F.tr], sm.vertices[F.tl] });
+			hi.insert(hi.end(), { b, b + 1, b + 2, b, b + 2, b + 3 });
+		}
+
+		if (!hi.empty())
+		{
+			glBindVertexArray(hVAO);
+			glBindBuffer(GL_ARRAY_BUFFER, hVBO);
+			glBufferData(GL_ARRAY_BUFFER, hv.size() * sizeof(glm::vec3), hv.data(), GL_DYNAMIC_DRAW);
+			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, hEBO);
+			glBufferData(GL_ELEMENT_ARRAY_BUFFER, hi.size() * sizeof(unsigned int), hi.data(), GL_DYNAMIC_DRAW);
+
+			highlightShader.Bind();
+			highlightShader.SetUniformMat4f("model", yarnModel);
+			highlightShader.SetUniformMat4f("view", view);
+			highlightShader.SetUniformMat4f("projection", projection);
+			highlightShader.SetUniform3v("color", glm::vec3(0.85f, 0.1f, 1.0f));
+
+			glDisable(GL_DEPTH_TEST);
+			glEnable(GL_BLEND);
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			glDrawElements(GL_TRIANGLES, (GLsizei)hi.size(), GL_UNSIGNED_INT, 0);
+			glDisable(GL_BLEND);
+			glEnable(GL_DEPTH_TEST);
+			glBindVertexArray(0);
+		}
 
 	//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++//
 	//++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++//
@@ -3418,6 +3658,31 @@ int main(int argc, char* argv[])
 
 		ImGui::Text("FPS: %.1f", fps);
 
+		int count = (int)std::count(selected.begin(), selected.end(), 1);
+		ImGui::Text("Selected faces: %d", count);
+
+		auto SetSelected = [&](StitchType t)
+			{
+				for (size_t i = 0; i < selected.size(); i++)
+					if (selected[i]) sm.faceType[i] = t;
+			};
+
+		if (ImGui::Button("Set Knit")) 
+			SetSelected(StitchType::Knit);
+		
+		ImGui::SameLine();
+
+		if (ImGui::Button("Set Purl")) 
+			SetSelected(StitchType::Purl);
+		
+		ImGui::SameLine();
+
+		if (ImGui::Button("Clear Selection")) 
+			std::fill(selected.begin(), selected.end(), 0);
+
+		ImGui::SliderFloat("Rest Jitter", &restJitter, 0.0f, 1.0f);
+		ImGui::InputInt("Jitter Seed", &jitterSeed);
+
 		if (ImGui::Combo("Skybox", &currentCubemap, skyboxNames, 5))
 		{
 			cubemapTexture = GetCubeMap(currentCubemap);
@@ -3442,6 +3707,7 @@ int main(int argc, char* argv[])
 		if (ImGui::Button("Regenerate Knit"))
 		{
 			RegenerateKnit();
+			selected.assign(sm.faces.size(), 0);
 		}
 
 		static int currentMethod = 1;   //Neighbor-Aware, matching the --solver default
