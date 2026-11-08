@@ -412,18 +412,23 @@ void BuildStitchMesh(StitchMesh& sm, int nRows, int nCols, float stitchWidth, fl
 	std::normal_distribution<float> gauss(0.0f, 1.0f);
 
 	int N = nRows * nCols;
-	std::vector<float> noise(N), rowT(nRows);
+	std::vector<float> noise(N), noise2(N), rowT(nRows), colT(nCols);
 	for (auto& x : noise) x = gauss(rng);
+	for (auto& x : noise2) x = gauss(rng);
 	for (auto& x : rowT)  x = gauss(rng);
+	for (auto& x : colT) x = gauss(rng);
 
 	// one box-blur pass for spatial correlation
 	std::vector<float> blurred = noise;
+	std::vector<float> blurred2 = noise2;
 
 	for (int r = 1; r < nRows - 1; r++)
 	{
 		for (int c = 1; c < nCols - 1; c++)
 		{
 			blurred[r * nCols + c] = 0.2f * (noise[r * nCols + c] + noise[(r - 1) * nCols + c] + noise[(r + 1) * nCols + c] + noise[r * nCols + c - 1] + noise[r * nCols + c + 1]);
+			blurred2[r * nCols + c] = 0.2f * (noise2[r * nCols + c] + noise2[(r - 1) * nCols + c] + noise2[(r + 1) * nCols + c] + noise2[r * nCols + c - 1] + noise2[r * nCols + c + 1]);
+
 		}
 	}
 
@@ -440,11 +445,14 @@ void BuildStitchMesh(StitchMesh& sm, int nRows, int nCols, float stitchWidth, fl
 			int edgeDist = std::min(std::min(r, nRows - 1 - r), std::min(c, nCols - 1 - c));
 			float w = glm::clamp(edgeDist / fade, 0.0f, 1.0f); // 0 on the border ring
 
-			float x = 0.7f * blurred[i] * 2.2f + 0.3f * rowT[r];
+			float x =blurred[i]  + 0.3f * rowT[r];
+			float y = blurred2[i] + 0.3f * colT[c];
 			float sc = glm::clamp(1.0f + w * jitter * x, 0.5f, 1.5f);
+			float sw= glm::clamp(1.0f + w * jitter * y, 0.5f, 1.5f);
+
 
 			sm.scaleCourse[i] = sc;
-			sm.scaleWale[i] = 1.0f / sc;
+			sm.scaleWale[i] = sw;
 		}
 	}
 }
@@ -3680,7 +3688,7 @@ int main(int argc, char* argv[])
 		if (ImGui::Button("Clear Selection")) 
 			std::fill(selected.begin(), selected.end(), 0);
 
-		ImGui::SliderFloat("Rest Jitter", &restJitter, 0.0f, 1.0f);
+		ImGui::SliderFloat("Rest Jitter", &restJitter, 0.0f, 2.0f);
 		ImGui::InputInt("Jitter Seed", &jitterSeed);
 
 		if (ImGui::Combo("Skybox", &currentCubemap, skyboxNames, 5))
