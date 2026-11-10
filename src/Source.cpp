@@ -212,6 +212,28 @@ struct StitchKnots
 
 };
 
+//ORIGAMI KNIT STUFF
+//instead of rasterizing, the edge length becomes the stitch count.
+//What to look out for: When a cell is connected to multiple folds. Have a priority marker for the folds.
+
+struct CreaseGraph
+{
+	std::vector<glm::vec2> vertices;
+
+	struct Crease
+	{
+		int v0, v1; //endpoints of each vertex
+		char fold; //'M' or 'V' for mountain and/or valley folds
+		int facetA, facetB; //the adjacent faces of the folds (it will be -1 for the boundary)
+	};
+
+	std::vector<Crease> creases; //vector holding every crease
+	struct Facet { std::vector<int> creases};
+	std::vector<Facet> facets;
+};
+
+std::vector<int> CellsForCrease(const CreaseGraph&, int creaseIdx, int nRows, int nCols);
+
 //basic stitch library
 enum class StitchType : uint8_t {Knit, Purl};
 
