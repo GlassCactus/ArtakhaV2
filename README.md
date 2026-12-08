@@ -161,7 +161,7 @@ printf '%s\n' 0.6 0.7 0.8 | xargs -P 8 -I{} \
 | ![R + click + drag](https://img.shields.io/badge/R%20%2B%20click%20%2B%20drag-1E88E5) | *(UI cursor mode)* Add to the selection, or remove if the first stitch was already selected |
 | ![Ctrl + mouse drag](https://img.shields.io/badge/Ctrl%20%2B%20mouse%20drag-1E88E5) | Orbit the light around the mesh |
 | ![F5](https://img.shields.io/badge/F5-30363D) | Save a screenshot to `screenshots/` |
-| ![Esc](https://img.shields.io/badge/Esc-BE0000) | Quit | | |
+| ![Esc](https://img.shields.io/badge/Esc-BE0000) | Quit |
 
 ## The Relaxation Solvers
 
