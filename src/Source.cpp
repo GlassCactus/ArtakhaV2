@@ -103,6 +103,10 @@ float kWale = 2.0f;
 //Neighbor-Aware solver
 float restJitter = 0.0f;
 int jitterSeed = 67;
+float randSizeW = 1.0f, randSizeH = 1.0f; // per-stitch random size: each interior stitch gets 1..max (1 = off)
+int randSizePatch = 1; // random size is shared by k x k blocks of stitches (1 = every stitch independent)
+struct SizeBand { int r0, r1; float w, h; bool cols; };
+std::vector<SizeBand> sizeBands; // --size-rows / --size-cols: whole rows (or columns) r0..r1 get size w x h (e.g. half vs full gauge)
 
 float kernelSpring = 2.0f;
 float boundSpring = 1.0f;
@@ -219,6 +223,7 @@ struct StitchMesh
 {
 	std::vector<glm::vec3> vertices;
 	std::vector<float> scaleCourse, scaleWale; //haha scale whale
+	std::vector<float> sizeCourse, sizeWale; // per-stitch gauge set by hand in the UI (1 = normal); multiplies the jitter scale
 
 	struct Face
 	{
@@ -415,6 +420,8 @@ void BuildStitchMesh(StitchMesh& sm, int nRows, int nCols, float stitchWidth, fl
 	std::vector<float> noise(N), rowT(nRows);
 	for (auto& x : noise) x = gauss(rng);
 	for (auto& x : rowT)  x = gauss(rng);
+	std::vector<float> colT(nCols); // drawn after noise/rowT so those keep their per-seed values
+	for (auto& x : colT)  x = gauss(rng);
 
 	// one box-blur pass for spatial correlation
 	std::vector<float> blurred = noise;
@@ -440,13 +447,48 @@ void BuildStitchMesh(StitchMesh& sm, int nRows, int nCols, float stitchWidth, fl
 			int edgeDist = std::min(std::min(r, nRows - 1 - r), std::min(c, nCols - 1 - c));
 			float w = glm::clamp(edgeDist / fade, 0.0f, 1.0f); // 0 on the border ring
 
-			float x = 0.7f * blurred[i] * 2.2f + 0.3f * rowT[r];
-			float sc = glm::clamp(1.0f + w * jitter * x, 0.5f, 1.5f);
+			// row + column bands; 0.707 keeps their combined size equal to the old row-only term
+			float x = 0.7f * blurred[i] * 2.2f + 0.3f * (rowT[r] + colT[c]) * 0.707f;
+			// log scale: e^s and e^-s are mirror images, so widening and narrowing are symmetric
+			// (1/sc was lopsided: 0.5x wide -> 2x tall, 1.5x wide -> 0.67x tall, so swatches grew taller).
+			float s = glm::clamp(w * jitter * x, -0.4f, 0.4f); // e^0.4 ~ 1.5x, e^-0.4 ~ 0.67x
 
-			sm.scaleCourse[i] = sc;
-			sm.scaleWale[i] = 1.0f / sc;
+			sm.scaleCourse[i] = std::exp(s);
+			sm.scaleWale[i] = std::exp(-s);
 		}
 	}
+
+	sm.sizeCourse.assign(N, 1.0f); // sizes reset on every rebuild, like faceType
+	sm.sizeWale.assign(N, 1.0f);
+
+	// Random per-stitch size. Drawn after the jitter noise, so jitter swatches keep their per-seed values.
+	bool randomOn = randSizeW != 1.0f || randSizeH != 1.0f;
+	if (randomOn)
+	{
+		std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+		int k = std::max(1, randSizePatch);
+		int pCols = nCols / k + 1;
+		std::vector<float> tPatch((nRows / k + 1) * pCols);
+		for (auto& x : tPatch) x = uni(rng);
+
+		for (int r = 2; r < nRows - 2; r++) // outer 2 rings stay 1 (jitter also fades out over them)
+			for (int c = 2; c < nCols - 2; c++)
+			{
+				float t = tPatch[(r / k) * pCols + c / k]; // one t per patch: width and height move together from 1 to max
+				sm.sizeCourse[r * nCols + c] = 1.0f + t * (randSizeW - 1.0f);
+				sm.sizeWale[r * nCols + c] = 1.0f + t * (randSizeH - 1.0f);
+			}
+	}
+
+	// Bands: rows (or columns if b.cols) r0..r1 inclusive, 0 = bottom row / left column (border included), full width / height.
+	for (auto& b : sizeBands)
+		for (int r = 0; r < nRows; r++)
+			for (int c = 0; c < nCols; c++)
+				if ((b.cols ? c : r) >= b.r0 && (b.cols ? c : r) <= b.r1)
+			{
+				sm.sizeCourse[r * nCols + c] = b.w;
+				sm.sizeWale[r * nCols + c] = b.h;
+			}
 }
 
 void BuildDualGraph(StitchMesh& sm, DualGraph& dg) //averages the location of every surrounding vertices of the stitch mesh with special handling of edge and corner cases. This was surprisingly fucking annoying b/c i was being dumb lol.
@@ -558,12 +600,12 @@ void RelaxNeighbor(StitchMesh& sm, DualGraph& dg, float timeStep, float kernelSp
 
 	auto Rc = [&](int a, int b) 
 		{ 
-			return 0.5f * rCourse * (sm.scaleCourse[a] + sm.scaleCourse[b]); 
+			return 0.5f * rCourse * (sm.scaleCourse[a] * sm.sizeCourse[a] + sm.scaleCourse[b] * sm.sizeCourse[b]); 
 		};
 
 	auto Rw = [&](int a, int b) 
 		{ 
-			return 0.5f * rWale * (sm.scaleWale[a] + sm.scaleWale[b]);   
+			return 0.5f * rWale * (sm.scaleWale[a] * sm.sizeWale[a] + sm.scaleWale[b] * sm.sizeWale[b]);   
 		};
 
 	//Makes it a lot easier to set the blocks in the sparse matrix. Each entry will fill out a 3x3 matrix inside the larger sparse matrix and then we'll solve the sparse system simultaneously.
@@ -2647,6 +2689,19 @@ static bool ExportFromCommandLine(int argc, char* argv[], int& exitCode)
 	eSlide       = FloatArg("--e-slide",       eSlide);
 	restJitter = FloatArg("--jitter", restJitter);
 	jitterSeed = IntArg("--seed", jitterSeed);
+	randSizeW = FloatArg("--rand-size-w", randSizeW);
+	randSizeH = FloatArg("--rand-size-h", randSizeH);
+	randSizePatch = IntArg("--rand-size-patch", randSizePatch);
+
+	// --size-rows a-b W H  (repeatable). e.g. --rows 24 gives 26 mesh rows, so --size-rows 0-12 2 1.5 is the bottom half. --size-cols does the same for columns (0 = left).
+	for (int i = 1; i + 3 < argc; i++)
+		if (!std::strcmp(argv[i], "--size-rows") || !std::strcmp(argv[i], "--size-cols"))
+		{
+			std::string rows = argv[i + 1];
+			size_t dash = rows.find('-');
+			sizeBands.push_back({ std::stoi(rows), std::stoi(dash == std::string::npos ? rows : rows.substr(dash + 1)),
+				std::stof(argv[i + 2]), std::stof(argv[i + 3]), argv[i][7] == 'c' });
+		}
 
 	//Without --export the overrides still stand, so the viewer opens preconfigured.
 	if (!HasFlag("--export")) return false;
@@ -3680,8 +3735,20 @@ int main(int argc, char* argv[])
 		if (ImGui::Button("Clear Selection")) 
 			std::fill(selected.begin(), selected.end(), 0);
 
+		// Per-stitch size (e.g. half vs full gauge). Applies to the selected stitches and relaxes live.
+		static float setSizeW = 1.0f, setSizeH = 1.0f;
+		ImGui::SliderFloat("Size Width", &setSizeW, 0.25f, 3.0f);
+		ImGui::SliderFloat("Size Height", &setSizeH, 0.25f, 3.0f);
+
+		if (ImGui::Button("Set Size"))
+			for (size_t i = 0; i < selected.size(); i++)
+				if (selected[i]) { sm.sizeCourse[i] = setSizeW; sm.sizeWale[i] = setSizeH; }
+
 		ImGui::SliderFloat("Rest Jitter", &restJitter, 0.0f, 1.0f);
 		ImGui::InputInt("Jitter Seed", &jitterSeed);
+		ImGui::SliderFloat("Random Size W (max)", &randSizeW, 1.0f, 3.0f);
+		ImGui::SliderFloat("Random Size H (max)", &randSizeH, 1.0f, 3.0f);
+		ImGui::SliderInt("Random Size Patch", &randSizePatch, 1, 16);
 
 		if (ImGui::Combo("Skybox", &currentCubemap, skyboxNames, 5))
 		{

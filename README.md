@@ -27,7 +27,7 @@ other yarn-level cloth tools.
 
 </div>
 
-**Contents** — [Features](#features) · [Gallery](#gallery) · [Dependencies](#dependencies) · [Building](#building) · [Command line](#command-line) · [Controls](#controls) · [Relaxation Solvers](#the-relaxation-solvers) · [Export](#export-smobj--bcc) · [Project layout](#project-layout) · [Acknowledgments](#acknowledgments) · [References](#references)
+**Contents** — [Features](#features) · [Gallery](#gallery) · [Dependencies](#dependencies) · [Building](#building) · [Command line](#headless-export--command-line) · [Controls](#controls) · [Relaxation Solvers](#the-relaxation-solvers) · [Variable stitch sizes](#variable-stitch-sizes) · [Export](#export-smobj--bcc) · [Project layout](#project-layout) · [Acknowledgments](#acknowledgments) · [References](#references)
 
 ---
 
@@ -38,6 +38,7 @@ other yarn-level cloth tools.
 | **Procedural stitch mesh**<br>![mesh](https://img.shields.io/badge/mesh-27AE60?style=for-the-badge) | Configurable rows/columns, course/wale rest lengths, built on a quad grid with a dual graph for neighbor-aware forces. |
 | **Two relaxation solvers**<br>![solver](https://img.shields.io/badge/solver-8E44AD?style=for-the-badge) | Swappable at runtime:<br>• *Original* — Per-vertex Newton step (stretch, shear, wale-bend springs).<br>• *Neighbor-Aware* — Global sparse Newton solve over the dual graph (kernel/boundary springs, shear, bend, slide energies) via `Eigen::ConjugateGradient`. |
 | **Procedural yarn geometry**<br>![yarn](https://img.shields.io/badge/yarn-BE0000?style=for-the-badge) | Per-stitch template curves (knit, purl, cast-on, bind-off, left/right selvage) sampled with Catmull-Rom splines and swept into tubes with parallel-transport frames. |
+| **Variable stitch sizes**<br>![size](https://img.shields.io/badge/size-16A085?style=for-the-badge) | Per-stitch rest lengths: smooth random jitter, hand-painted sizes, random sizes in k×k patches, and row bands for mixed-gauge sheets (e.g. half / full gauge). See [Variable stitch sizes](#variable-stitch-sizes). |
 | **Mesh morphing**<br>![morph](https://img.shields.io/badge/morph-F39C12?style=for-the-badge) | Bends, twists, stretches, shears, or wraps the swatch onto a sphere for garment-shaping previews before relaxation. |
 | **One-click export**<br>![i/o](https://img.shields.io/badge/i%2Fo-546E7A?style=for-the-badge) | relax to convergence and write out `.smobj` + `.bcc` for the current swatch. |
 
@@ -90,8 +91,10 @@ cmake -S . -B build
 cmake --build build --config Release
 ```
 
-The build copies `res/` next to the executable, so it runs correctly regardless of
-the working directory it is launched from.
+Asset paths (`res/`, `output/`, `screenshots/`) are relative to the working directory.
+The build copies `res/` next to the executable, so the viewer runs when launched from
+either the project root or the build folder; launch from the project root to have
+exports and screenshots land in this repo's `output/` and `screenshots/`.
 
 > [!NOTE]
 > Targets **OpenGL 4.1 core / GLSL 410** on both platforms — macOS caps out there, so
@@ -106,23 +109,30 @@ For Windows users, `build.bat` can also be used to configure, build, and launch 
 ```
 
 Every tuning parameter in the ImGui panel can also be set from the command line, so a
-swatch can be configured — or exported — without touching the UI.
+swatch can be configured — or exported — without touching the UI. (The one exception is
+hand-painted stitch sizes, which are viewer-only; `--size-rows` covers row bands.)
 
 ```sh
 ./build/ArtakhaV2 --rows 16 --cols 16 --rest-course 0.6    # viewer, preconfigured
 ./build/ArtakhaV2 --rows 16 --cols 16 --export             # relax, write both files, quit
+./build/ArtakhaV2 --rows 24 --cols 24 --size-rows 0-12 2 1.5 --export          # bottom half at a bigger gauge
+./build/ArtakhaV2 --rows 24 --cols 24 --rand-size-w 2 --rand-size-h 1.5 --rand-size-patch 6 --seed 5
 ```
 
 | Flag | | Default |
 | :--- | :---: | :--- |
 | `--export` | ![action](https://img.shields.io/badge/action-BE0000) | relax to convergence, write both files, exit |
-| `--rows` `--cols` | ![mesh](https://img.shields.io/badge/mesh-27AE60) | `8` `8` — a 2-stitch border is added, as in the viewer |
+| `--rows` `--cols` | ![mesh](https://img.shields.io/badge/mesh-27AE60) | `8` `8` — a 1-stitch border is added on each side, as in the viewer (`--rows 24` builds 26 rows) |
 | `--stitch-width` `--stitch-height` | ![mesh](https://img.shields.io/badge/mesh-27AE60) | `1.0` `1.0` |
 | `--rest-course` `--rest-wale` | ![mesh](https://img.shields.io/badge/mesh-27AE60) | `0.75` `0.75` |
 | `--solver` | ![solver](https://img.shields.io/badge/solver-8E44AD) | `neighbor`, or `original` for the per-vertex solve |
 | `--k-stretch` `--k-shear` `--k-wale` | ![solver](https://img.shields.io/badge/solver-8E44AD) | `5.0` `0.2` `2.0` — original solver |
 | `--kernel-spring` `--bound-spring` | ![solver](https://img.shields.io/badge/solver-8E44AD) | `2.0` `1.0` — neighbor-aware |
 | `--e-shear` `--e-bend` `--e-slide` | ![solver](https://img.shields.io/badge/solver-8E44AD) | `2.0` `30.0` `5.0` — neighbor-aware |
+| `--jitter` `--seed` | ![size](https://img.shields.io/badge/size-16A085) | `0.0` `67` — smooth random rest-length jitter (0–1); `--seed` also drives `--rand-size-*` |
+| `--rand-size-w` `--rand-size-h` | ![size](https://img.shields.io/badge/size-16A085) | `1.0` `1.0` (off) — random stitch size from 1× up to this max; width and height move together |
+| `--rand-size-patch` | ![size](https://img.shields.io/badge/size-16A085) | `1` — stitches share one random size per k×k block (`1` = every stitch independent) |
+| `--size-rows a-b W H`<br>`--size-cols a-b W H` | ![size](https://img.shields.io/badge/size-16A085) | none — rows `a`–`b` (inclusive, `0` = bottom, border rows count) get size `W`×`H` across the full width; `--size-cols` does the same for columns (`0` = left); repeatable |
 | `--time-step` `--iters` `--tol` | ![converge](https://img.shields.io/badge/converge-F39C12) | `0.1` `60000` `1e-6` — `--iters` is a ceiling; `--tol` stops it early |
 | `--out-smobj` `--out-bcc` | ![i/o](https://img.shields.io/badge/i%2Fo-546E7A) | `output/relaxed_stitch.smobj` `output/relaxed_yarn.bcc` |
 
@@ -147,6 +157,8 @@ printf '%s\n' 0.6 0.7 0.8 | xargs -P 8 -I{} \
 | ![Scroll](https://img.shields.io/badge/Scroll-1E88E5) ![QE](https://img.shields.io/badge/Q%20E-30363D)| Move forward/back along view direction |
 | ![Mouse](https://img.shields.io/badge/Mouse-1E88E5) | Look around | 
 | ![Alt](https://img.shields.io/badge/Alt-30363D) | Toggle quad-preview mode + UI cursor mode |
+| ![Click + drag](https://img.shields.io/badge/Click%20%2B%20drag-1E88E5) | *(UI cursor mode)* Select stitches, replacing the selection |
+| ![R + click + drag](https://img.shields.io/badge/R%20%2B%20click%20%2B%20drag-1E88E5) | *(UI cursor mode)* Add to the selection, or remove if the first stitch was already selected |
 | ![Ctrl + mouse drag](https://img.shields.io/badge/Ctrl%20%2B%20mouse%20drag-1E88E5) | Orbit the light around the mesh |
 | ![F5](https://img.shields.io/badge/F5-30363D) | Save a screenshot to `screenshots/` |
 | ![Esc](https://img.shields.io/badge/Esc-BE0000) | Quit | | |
@@ -163,6 +175,31 @@ plausible knit shape:
 
 Both are exposed live in the ImGui panel so you can compare convergence
 behavior and tune spring/energy constants per run.
+
+## Variable Stitch Sizes
+
+Each stitch's rest lengths are the global `--rest-course` / `--rest-wale` times a
+per-stitch **jitter** factor times a per-stitch **size** factor. Only the
+**Neighbor-Aware** solver reads the per-stitch factors; the Original solver uses the
+global rest lengths everywhere.
+
+| Source | How to set it | What it does |
+| :--- | :--- | :--- |
+| **Jitter** | *Rest Jitter* / *Jitter Seed*, `--jitter` `--seed` | Smooth random noise in row and column bands. Area-preserving and symmetric (width `e^s`, height `e^-s`, about 0.67×–1.5×), so stitches change shape, not yarn length. Fades out over the outer two rings. |
+| **Hand-painted size** | Select stitches, set *Size Width* / *Size Height*, press **Set Size** | Applies live, no regenerate needed. Cleared by **Regenerate Knit**, like Knit / Purl. Viewer only. |
+| **Random size** | *Random Size W / H (max)*, *Random Size Patch*, `--rand-size-w` `--rand-size-h` `--rand-size-patch` | Each k×k patch of interior stitches draws one size between 1× and the max (outer two rings stay 1×). |
+| **Row / column bands** | `--size-rows a-b W H`, `--size-cols a-b W H` (repeatable) | Whole rows or columns set to `W`×`H`, e.g. a half-gauge bottom (or left) half. Applied after random sizes, so bands win where they cover. |
+
+Jitter and random-size sliders apply on **Regenerate Knit**. With every size at 1 and
+jitter at 0, output is identical to a plain swatch.
+
+> [!NOTE]
+> The relaxation smooths sizes toward their neighbours, so isolated per-stitch
+> differences mostly average out (with `--rand-size-patch 1` only ~17% of the
+> random variation survives on a 24×24 swatch, vs ~46% for 6×6 patches). The mesh also
+> stays planar, so a mixed-gauge sheet fans out in-plane rather than ruffling, and
+> neighbouring bands pull each other's widths toward a compromise. Half-gauge sizes
+> such as `2 1.5` above are placeholders, not calibrated values.
 
 ## Export: .smobj / .bcc
 
